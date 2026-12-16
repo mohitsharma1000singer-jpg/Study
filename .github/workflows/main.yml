@@ -15,105 +15,28 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
-
       - name: Unpack code parts
-        run: |
-          python3 - <<'PYEOF'
-          import glob, os, re, sys
-          paths = []
-          all_txt = []
-          for root, dirs, files in os.walk('.'):
-              dirs[:] = [d for d in dirs if d not in ('.git', 'proj')]
-              for fn in files:
-                  if fn.lower().endswith('.txt'):
-                      p = os.path.join(root, fn)
-                      all_txt.append(p)
-                      try:
-                          head = open(p, encoding='utf-8-sig', errors='ignore').read(300)
-                      except Exception:
-                          continue
-                      if '@@@BUNDLE PART' in head:
-                          paths.append(p)
-          print('txt files in repo:', all_txt)
-          if not paths:
-              print('ERROR: no code-part txt files found (need files whose first line is @@@BUNDLE PART n/4)'); sys.exit(1)
-          parts = {}
-          total = 0
-          for p in paths:
-              data = open(p, encoding='utf-8-sig').read().replace('\r\n', '\n')
-              m = re.search(r'@@@BUNDLE PART (\d+)/(\d+)', data)
-              if not m:
-                  print('ERROR: bad header in', p); sys.exit(1)
-              parts[int(m.group(1))] = data
-              total = int(m.group(2))
-          missing = [i for i in range(1, total + 1) if i not in parts]
-          if missing:
-              print('ERROR: missing parts', missing, 'found', sorted(parts)); sys.exit(1)
-          count = 0
-          for n in sorted(parts):
-              cur = None
-              buf = []
-              for line in parts[n].split('\n'):
-                  if line.startswith('@@@FILE: '):
-                      cur = line[9:].strip()
-                      buf = []
-                  elif line.startswith('@@@END'):
-                      if cur:
-                          dest = os.path.join('proj', cur)
-                          os.makedirs(os.path.dirname(dest), exist_ok=True)
-                          with open(dest, 'w', encoding='utf-8', newline='\n') as f:
-                              f.write('\n'.join(buf) + '\n')
-                          count += 1
-                      cur = None
-                  elif cur is not None:
-                      buf.append(line)
-          print('files written:', count)
-          if count == 0:
-              sys.exit(1)
-          PYEOF
-
-      - name: Prepare fixed signing key
-        run: |
-          mkdir -p keystore
-          if [ ! -f keystore/debug.keystore ]; then
-            keytool -genkeypair -keystore keystore/debug.keystore -storepass android -keypass android -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 36500 -dname "CN=AIStudy,O=Mohit,C=IN"
-            git config user.name "build-bot"
-            git config user.email "build-bot@users.noreply.github.com"
-            git add keystore/debug.keystore
-            git commit -m "Add fixed debug keystore"
-            git push || echo "WARNING: could not save keystore; next build may need uninstall"
-          fi
-          mkdir -p proj/keystore
-          cp keystore/debug.keystore proj/keystore/debug.keystore
-
+        run: python3 unpack.py
+      - name: Prepare signing key
+        run: bash prepare.sh
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.7'
-
       - name: Build APK
         working-directory: proj
         run: gradle assembleDebug --no-daemon --stacktrace
-
       - name: Collect APK
-        run: |
-          APK=$(find proj/app/build/outputs/apk/debug -name '*.apk' | head -n 1)
-          if [ -z "$APK" ]; then echo "ERROR: APK not found"; exit 1; fi
-          mkdir -p out
-          cp "$APK" out/AI-Study-Chat.apk
-
+        run: mkdir -p out && cp proj/app/build/outputs/apk/debug/*.apk out/AI-Study-Chat.apk
       - uses: actions/upload-artifact@v4
-         with:
+        with:
           name: AI-Study-APK
           path: out/AI-Study-Chat.apk
-
-      - name: Publish release (direct APK link)
+      - name: Publish release
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release create "build-${{ github.run_number }}" out/AI-Study-Chat.apk --title "AI Study build ${{ github.run_number }}" --notes "Direct APK download"  --latest
+        run: gh release create "build-$GITHUB_RUN_NUMBER" out/AI-Study-Chat.apk --title "AI Study build" --notes "APK" --latest
