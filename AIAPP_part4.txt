@@ -1,0 +1,595 @@
+@@@BUNDLE PART 4/4
+@@@FILE: app/src/main/java/com/mohit/aistudy/JobRunner.kt
+package com.mohit.aistudy
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.graphics.pdf.PdfRenderer
+import android.media.MediaMetadataRetriever
+import android.os.ParcelFileDescriptor
+import android.util.Base64
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.io.File
+
+/**
+ * Chunk-and-merge pipeline.
+ * Big file -> small chunks -> every chunk is converted separately (nothing is shortened)
+ * and saved to internal storage -> all chunk outputs are merged in order at the end.
+ * A killed or failed job resumes from the last finished chunk.
+ */
+class JobRunner(private val ctx: Context, private val jobId: String, private val notify: (String) -> Unit) {
+    companion object {
+        const val PDF_PAGES_PER_CHUNK = 4
+        const val AUDIO_CHUNK_SEC = 480
+        const val VIDEO_CHUNK_SEC = 300
+        const val TEXT_CHUNK_CHARS = 12000
+        const val PAGE_WIDTH_PX = 1800
+
+        private const val CHUNK_SYSTEM =
+            "आप परीक्षा-तैयारी के लिए अध्ययन-सामग्री को पूरी निष्ठा से रूपांतरित करने वाले अनुभवी शिक्षक हैं। आप कभी भी मूल सामग्री को छोटा या संक्षिप्त नहीं करते।"
+    }
+
+    private lateinit var job: Job
+    private var key = ""
+    private val modelsUsed = LinkedHashSet<String>()
+
+    private fun progress(text: String) {
+        notify(text)
+        Events.progress(job.chatId, text)
+    }
+
+    fun run() {
+        val j = JobStore.load(ctx, jobId) ?: return
+        job = j
+        key = ApiKeyStore.get(ctx)
+        job.status = "running"
+        job.error = ""
+        JobStore.save(ctx, job)
+        try {
+            if (key.isBlank()) {
+                throw IllegalStateException("API Key सेव नहीं है। होम स्क्रीन पर Key सेव करें।")
+            }
+            progress("काम शुरू हुआ")
+            val partMsgs = ArrayList<String>()
+            val full = StringBuilder()
+            val names = ArrayList<String>()
+            for (i in job.inputs.indices) {
+                val inp = job.inputs[i]
+                names.add(inp.name)
+                val parts = processInput(i, inp)
+                val total = parts.size
+                for (c in parts.indices) {
+                    val head = "[" + inp.name + " — भाग " + (c + 1) + "/" + total + "]\n"
+                    partMsgs.add(head + parts[c])
+                    full.append("=====  ").append(head.trim()).append("  =====\n").append(parts[c]).append("\n\n")
+                }
+            }
+            val title = names.joinToString(", ")
+            val stamp = System.currentTimeMillis()
+            val fileName = "AIStudy_" + stamp + ".txt"
+            val header = "अध्ययन-रूपांतरण: $title\nसमय: " + fmtTime(stamp) + "\nप्रयुक्त मॉडल: " + modelsUsed.joinToString(", ") + "\n\n"
+            val saved = Exporter.saveText(ctx, fileName, header + full.toString())
+            val savedNote = if (saved.isEmpty()) "(फ़ाइल सहेजी नहीं जा सकी)" else "पूरा पाठ फ़ाइल में सहेजा गया: $saved"
+            val summary = "प्रोसेसिंग पूरी हुई: $title\nकुल भाग: " + partMsgs.size +
+                "। हर भाग नीचे अलग संदेश में है और सब क्रम से जुड़े हैं।\n" + savedNote
+            val models = modelsUsed.joinToString(", ")
+            ChatStore.update(ctx, job.chatId) { chat ->
+                chat.messages.add(Msg("assistant", summary, "chunk-merge"))
+                for (p in partMsgs) {
+                    chat.messages.add(Msg("assistant", p, models))
+                }
+                chat.updated = System.currentTimeMillis()
+            }
+            job.status = "done"
+            JobStore.save(ctx, job)
+            cleanup()
+            notify("पूरा हुआ")
+            Events.finish(job.chatId, "फ़ाइल प्रोसेसिंग पूरी हुई। " + savedNote)
+        } catch (e: Exception) {
+            val msg = e.message ?: e.toString()
+            job.status = "failed"
+            job.error = msg
+            JobStore.save(ctx, job)
+            ChatStore.addMessage(
+                ctx, job.chatId,
+                Msg("error", "फ़ाइल प्रोसेसिंग अधूरी रुकी: $msg\nहोम स्क्रीन पर \"अधूरा कार्य जारी रखें\" दबाने पर काम वहीं से आगे बढ़ेगा जहाँ रुका था।")
+            )
+            notify("अधूरा रुका")
+            Events.finish(job.chatId, "फ़ाइल प्रोसेसिंग अधूरी रुकी: $msg")
+        }
+    }
+
+    private fun cleanup() {
+        for (i in job.inputs.indices) {
+            val f = File(JobStore.dir(ctx, job.id), "upload_$i.json")
+            if (f.exists()) {
+                try {
+                    Gemini.deleteFile(key, JSONObject(f.readText()).getString("name"))
+                } catch (e: Exception) {
+                    // ignore
+                }
+            }
+        }
+        JobStore.deleteInputs(job)
+    }
+
+    private fun processInput(i: Int, inp: JobInput): List<String> {
+        return when (inp.kind) {
+            "pdf" -> processPdf(i, inp)
+            "audio" -> processMedia(i, inp, AUDIO_CHUNK_SEC)
+            "video" -> processMedia(i, inp, VIDEO_CHUNK_SEC)
+            "text" -> processText(i, inp)
+            "image" -> processImage(i, inp)
+            else -> listOf("[यह फ़ाइल-प्रकार अभी समर्थित नहीं है, इसलिए छोड़ दी गई: " + inp.name + "]")
+        }
+    }
+
+    // ------------------------------------------------------------ prompts
+
+    private fun chunkPrompt(name: String, c: Int, n: Int, range: String, extra: String): String {
+        val num = c + 1
+        val sb = StringBuilder()
+        sb.append("यह सामग्री \"").append(name).append("\" का भाग ").append(num).append("/").append(n).append(" है (").append(range).append("). ")
+        sb.append("केवल इसी भाग पर काम करें; बाकी भाग अलग से प्रोसेस होंगे, इसलिए आगे-पीछे की बातें अपनी ओर से न जोड़ें।\n\n")
+        sb.append("कड़े नियम:\n")
+        sb.append("1. मूल सामग्री को संक्षिप्त या छोटा (summarize) बिल्कुल न करें। हर तथ्य, नाम, तिथि, आँकड़ा, परिभाषा, उदाहरण, सूत्र और तर्क पूरा रखें। कुछ भी न छोड़ें।\n")
+        sb.append("2. जो बात मूल सामग्री में नहीं है उसे मूल बताकर न लिखें। अपनी ओर से जोड़ी गई व्याख्या या उदाहरण पर \"[व्याख्या]\" का चिह्न लगाएँ।\n")
+        sb.append("3. जो हिस्सा अस्पष्ट, अश्रव्य या अपठनीय है उसका अनुमान न लगाएँ; वहाँ \"[अस्पष्ट]\" लिखें।\n")
+        sb.append("4. उत्तर हिंदी (देवनागरी) में दें। अंग्रेज़ी शब्द और नाम कोष्ठक में मूल रूप में रखें।\n")
+        sb.append("5. Markdown के प्रतीक (#, *, **, |, ---) का प्रयोग न करें। शीर्षक अलग पंक्ति में लिखें और बिंदुओं के लिए \"-\" या 1., 2. का प्रयोग करें।\n\n")
+        sb.append("उत्तर इसी क्रम में, इन्हीं चार शीर्षकों के साथ दें:\n")
+        sb.append("भाग ").append(num).append(" — बुनियादी समझ:\n")
+        sb.append("इस भाग को समझने के लिए ज़रूरी शब्दावली और अवधारणाएँ सरल भाषा में स्पष्ट करें।\n")
+        sb.append("भाग ").append(num).append(" — पूर्ण सामग्री (रूपरेखा और स्पष्ट व्यावहारिक भाषा में):\n")
+        sb.append("सैद्धांतिक और कठिन सामग्री को शीर्षक, उपशीर्षक और बिंदुओं की रूपरेखा में बदलिए। हर बिंदु पूरा लिखिए, संक्षेप में नहीं।\n")
+        sb.append("भाग ").append(num).append(" — व्यावहारिक रूप:\n")
+        sb.append("कठिन सिद्धांतों के लिए वास्तविक जीवन या भारतीय संदर्भ के उदाहरण दीजिए और बताइए कि परीक्षा के उत्तर में इन्हें कैसे लिखा जाए।\n")
+        sb.append("भाग ").append(num).append(" — आलोचनात्मक मूल्यांकन:\n")
+        sb.append("इस भाग के विचारों की सीमाएँ, प्रति-तर्क या विरोधी मत, आलोचक और उनके तर्क, तथा चुनौतियाँ लिखिए।\n")
+        if (extra.isNotBlank()) {
+            sb.append("\n").append(extra).append("\n")
+        }
+        if (job.instruction.isNotBlank()) {
+            sb.append("\nयूज़र का अतिरिक्त निर्देश: ").append(job.instruction).append("\n")
+        }
+        return sb.toString()
+    }
+
+    /** Runs every chunk; finished chunks are read back from internal storage when resuming. */
+    private fun runChunks(i: Int, total: Int, makeParts: (Int) -> JSONArray): List<String> {
+        val dir = JobStore.dir(ctx, job.id)
+        val res = ArrayList<String>()
+        val files = job.inputs.size
+        for (c in 0 until total) {
+            val f = File(dir, "out_" + i + "_" + c + ".txt")
+            if (f.exists() && f.length() > 0L) {
+                res.add(f.readText(Charsets.UTF_8))
+                continue
+            }
+            progress("फ़ाइल " + (i + 1) + "/" + files + ": भाग " + (c + 1) + "/" + total + " प्रोसेस हो रहा है")
+            val parts = makeParts(c)
+            val r = Gemini.generate(key, CHUNK_SYSTEM, JSONArray().put(Gemini.content("user", parts))) { st -> progress(st) }
+            modelsUsed.add(r.model)
+            val text = r.text.trim()
+            f.writeText(text, Charsets.UTF_8)
+            res.add(text)
+            progress("फ़ाइल " + (i + 1) + "/" + files + ": भाग " + (c + 1) + "/" + total + " पूरा हुआ")
+            Thread.sleep(1500)
+        }
+        return res
+    }
+
+    // ---------------------------------------------------------------- PDF
+
+    private fun processPdf(i: Int, inp: JobInput): List<String> {
+        val pfd = ParcelFileDescriptor.open(File(inp.path), ParcelFileDescriptor.MODE_READ_ONLY)
+        val renderer = PdfRenderer(pfd)
+        try {
+            val pages = renderer.pageCount
+            if (pages <= 0) {
+                throw IllegalStateException("PDF में कोई पृष्ठ नहीं मिला")
+            }
+            val per = PDF_PAGES_PER_CHUNK
+            val total = (pages + per - 1) / per
+            return runChunks(i, total) { c ->
+                val from = c * per
+                val to = minOf(pages, from + per) - 1
+                val range = "पृष्ठ " + (from + 1) + " से " + (to + 1) + " (कुल " + pages + " पृष्ठ)"
+                val parts = JSONArray()
+                parts.put(Gemini.textPart("यह किसी PDF के पृष्ठों के चित्र हैं। " + chunkPrompt(inp.name, c, total, range, "")))
+                for (p in from..to) {
+                    parts.put(Gemini.textPart("पृष्ठ " + (p + 1) + ":"))
+                    parts.put(Gemini.inlinePart("image/jpeg", renderPage(renderer, p)))
+                }
+                parts
+            }
+        } finally {
+            try {
+                renderer.close()
+            } catch (e: Exception) {
+                // ignore
+            }
+            try {
+                pfd.close()
+            } catch (e: Exception) {
+                // ignore
+            }
+        }
+    }
+
+    private fun renderPage(renderer: PdfRenderer, index: Int): String {
+        val page = renderer.openPage(index)
+        try {
+            val scale = PAGE_WIDTH_PX.toFloat() / page.width.toFloat()
+            val w = PAGE_WIDTH_PX
+            val h = (page.height * scale).toInt()
+            val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            bmp.eraseColor(Color.WHITE)
+            page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+            val bos = ByteArrayOutputStream()
+            bmp.compress(Bitmap.CompressFormat.JPEG, 85, bos)
+            bmp.recycle()
+            return Base64.encodeToString(bos.toByteArray(), Base64.NO_WRAP)
+        } finally {
+            page.close()
+        }
+    }
+
+    // ------------------------------------------------------ audio / video
+
+    private fun durationSec(path: String): Int {
+        val r = MediaMetadataRetriever()
+        return try {
+            r.setDataSource(path)
+            val ms = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+            (ms / 1000L).toInt()
+        } catch (e: Exception) {
+            0
+        } finally {
+            try {
+                r.release()
+            } catch (e: Exception) {
+                // ignore
+            }
+        }
+    }
+
+    private fun stamp(sec: Int): String {
+        val h = sec / 3600
+        val m = (sec % 3600) / 60
+        val s = sec % 60
+        return if (h > 0) String.format("%d:%02d:%02d", h, m, s) else String.format("%02d:%02d", m, s)
+    }
+
+    private fun uploaded(i: Int, inp: JobInput, mime: String): FileRef {
+        val cache = File(JobStore.dir(ctx, job.id), "upload_$i.json")
+        if (cache.exists()) {
+            try {
+                val o = JSONObject(cache.readText())
+                if (Gemini.fileAlive(key, o.getString("name"))) {
+                    return FileRef(o.getString("name"), o.getString("uri"), o.getString("mime"))
+                }
+            } catch (e: Exception) {
+                // upload again below
+            }
+        }
+        progress("फ़ाइल " + (i + 1) + ": Gemini पर अपलोड हो रही है (बड़ी फ़ाइल में समय लग सकता है)")
+        val ref = Gemini.uploadFile(key, File(inp.path), mime)
+        val o = JSONObject()
+        o.put("name", ref.name)
+        o.put("uri", ref.uri)
+        o.put("mime", ref.mime)
+        cache.writeText(o.toString())
+        return ref
+    }
+
+    private fun processMedia(i: Int, inp: JobInput, chunkSec: Int): List<String> {
+        val mime = FileKinds.apiMime(inp.kind, inp.name, inp.mime)
+        val dur = durationSec(inp.path)
+        val total = if (dur <= 0) 1 else (dur + chunkSec - 1) / chunkSec
+        val ref = uploaded(i, inp, mime)
+        val isVideo = inp.kind == "video"
+        return runChunks(i, total) { c ->
+            val range: String
+            val extra: String
+            if (dur <= 0) {
+                range = "पूरी फ़ाइल"
+                extra = "यह " + (if (isVideo) "वीडियो" else "ऑडियो") + " है। पूरी फ़ाइल की सामग्री को आधार बनाइए।"
+            } else {
+                val a = c * chunkSec
+                val b = minOf(dur, a + chunkSec)
+                range = "समय " + stamp(a) + " से " + stamp(b) + " (कुल अवधि " + stamp(dur) + ")"
+                extra = (if (isVideo) "यह वीडियो है। बोले गए शब्दों के साथ स्क्रीन पर दिखे टेक्स्ट, चार्ट, आरेख और बोर्ड-लेखन को भी शामिल कीजिए। " else "यह ऑडियो है। ") +
+                    "केवल समय " + stamp(a) + " से " + stamp(b) + " के बीच की सामग्री लीजिए। " +
+                    "अंत-समय पर कोई वाक्य कट रहा हो तो उसे पूरा करने के लिए अधिकतम 20 सेकंड आगे तक सुनिए; शुरुआती समय पर अधूरे वाक्य का शुरुआती टुकड़ा छोड़ दीजिए (वह पिछले भाग में होगा)।"
+            }
+            val parts = JSONArray()
+            parts.put(Gemini.filePart(ref.mime, ref.uri))
+            parts.put(Gemini.textPart(chunkPrompt(inp.name, c, total, range, extra)))
+            parts
+        }
+    }
+
+    // ---------------------------------------------------- text and image
+
+    private fun splitText(s: String, size: Int): List<String> {
+        val out = ArrayList<String>()
+        var i = 0
+        while (i < s.length) {
+            var end = minOf(s.length, i + size)
+            if (end < s.length) {
+                val cut = s.lastIndexOf("\n\n", end)
+                if (cut > i + size / 2) {
+                    end = cut + 2
+                } else {
+                    val cut2 = s.lastIndexOf('\n', end)
+                    if (cut2 > i + size / 2) {
+                        end = cut2 + 1
+                    }
+                }
+            }
+            out.add(s.substring(i, end))
+            i = end
+        }
+        return out
+    }
+
+    private fun processText(i: Int, inp: JobInput): List<String> {
+        val text = File(inp.path).readText(Charsets.UTF_8)
+        if (text.isBlank()) {
+            return listOf("[फ़ाइल खाली है: " + inp.name + "]")
+        }
+        val chunks = splitText(text, TEXT_CHUNK_CHARS)
+        val total = chunks.size
+        return runChunks(i, total) { c ->
+            val range = "पाठ का हिस्सा " + (c + 1) + "/" + total
+            val parts = JSONArray()
+            parts.put(Gemini.textPart(chunkPrompt(inp.name, c, total, range, "")))
+            parts.put(Gemini.textPart("=== मूल पाठ शुरू ===\n" + chunks[c] + "\n=== मूल पाठ समाप्त ==="))
+            parts
+        }
+    }
+
+    private fun processImage(i: Int, inp: JobInput): List<String> {
+        val mime = FileKinds.apiMime("image", inp.name, inp.mime)
+        return runChunks(i, 1) { c ->
+            val b64 = Base64.encodeToString(File(inp.path).readBytes(), Base64.NO_WRAP)
+            val parts = JSONArray()
+            parts.put(Gemini.textPart("यह एक चित्र है; इसमें लिखा या दिखाया गया सब कुछ पढ़कर आधार बनाइए। " + chunkPrompt(inp.name, c, 1, "पूरा चित्र", "")))
+            parts.put(Gemini.inlinePart(mime, b64))
+            parts
+        }
+    }
+}
+@@@END
+@@@FILE: app/src/main/java/com/mohit/aistudy/ShareReceiverActivity.kt
+package com.mohit.aistudy
+
+import android.app.Activity
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.provider.OpenableColumns
+import android.text.InputType
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.RadioButton
+import android.widget.RadioGroup
+import android.widget.ScrollView
+import android.widget.TextView
+import java.io.File
+import java.io.FileOutputStream
+import java.util.UUID
+
+/** Opens when a file or text is shared to this app from WhatsApp, Files, Recorder and so on. */
+class ShareReceiverActivity : Activity() {
+    private val uris = ArrayList<Uri>()
+    private var sharedText = ""
+    private lateinit var statusView: TextView
+    private lateinit var startBtn: android.widget.Button
+    private lateinit var instruction: EditText
+    private lateinit var newChatRadio: RadioButton
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        collect(intent)
+
+        // A short shared text simply becomes a normal chat message draft.
+        if (uris.isEmpty() && sharedText.isNotEmpty() && sharedText.length < 4000) {
+            val c = ChatStore.create(this)
+            val i = Intent(this, ChatActivity::class.java)
+            i.putExtra("chat_id", c.id)
+            i.putExtra("prefill", sharedText)
+            startActivity(i)
+            finish()
+            return
+        }
+
+        val scroll = ScrollView(this)
+        val root = LinearLayout(this)
+        root.orientation = LinearLayout.VERTICAL
+        scroll.addView(root)
+        root.addView(Ui.heading(this, "साझा की गई सामग्री"))
+
+        statusView = Ui.label(this, "")
+        Ui.live(statusView)
+
+        if (uris.isEmpty() && sharedText.isEmpty()) {
+            root.addView(Ui.label(this, "कोई फ़ाइल या पाठ नहीं मिला।"))
+            root.addView(Ui.button(this, "होम पर जाएँ") {
+                startActivity(Intent(this, MainActivity::class.java))
+                finish()
+            })
+            setContentView(scroll)
+            return
+        }
+
+        val names = ArrayList<String>()
+        for (u in uris) {
+            names.add(displayName(u))
+        }
+        val what = if (uris.isEmpty()) "लंबा पाठ (" + sharedText.length + " अक्षर)" else names.joinToString(", ")
+        root.addView(Ui.label(this, "प्रोसेस होने वाली सामग्री: $what"))
+        root.addView(Ui.label(this, "सामग्री छोटे-छोटे भागों में बँटकर प्रोसेस होगी, बिना संक्षेप किए। हर भाग का परिणाम सहेजा जाता है और अंत में सब क्रम से जुड़ जाता है।"))
+
+        instruction = EditText(this)
+        instruction.hint = "अतिरिक्त निर्देश (वैकल्पिक), जैसे: राजनीति विज्ञान, 15 अंक के उत्तर के अनुसार"
+        instruction.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+        root.addView(instruction)
+
+        val group = RadioGroup(this)
+        newChatRadio = RadioButton(this)
+        newChatRadio.text = "नई चैट में भेजें"
+        newChatRadio.id = 1001
+        val lastRadio = RadioButton(this)
+        lastRadio.text = "पिछली खुली चैट में भेजें"
+        lastRadio.id = 1002
+        group.addView(newChatRadio)
+        group.addView(lastRadio)
+        newChatRadio.isChecked = true
+        root.addView(group)
+
+        startBtn = Ui.button(this, "प्रोसेस शुरू करें") { start() }
+        root.addView(startBtn)
+        root.addView(statusView)
+        setContentView(scroll)
+    }
+
+    @Suppress("DEPRECATION")
+    private fun collect(i: Intent?) {
+        if (i == null) {
+            return
+        }
+        val action = i.action
+        if (action == Intent.ACTION_SEND) {
+            val u: Uri? = if (Build.VERSION.SDK_INT >= 33) {
+                i.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+            } else {
+                i.getParcelableExtra(Intent.EXTRA_STREAM)
+            }
+            if (u != null) {
+                uris.add(u)
+            }
+            if (uris.isEmpty()) {
+                val cd = i.clipData
+                if (cd != null) {
+                    for (k in 0 until cd.itemCount) {
+                        val cu = cd.getItemAt(k).uri
+                        if (cu != null) {
+                            uris.add(cu)
+                        }
+                    }
+                }
+            }
+            if (uris.isEmpty()) {
+                sharedText = i.getStringExtra(Intent.EXTRA_TEXT) ?: ""
+            }
+        } else if (action == Intent.ACTION_SEND_MULTIPLE) {
+            val list: ArrayList<Uri>? = if (Build.VERSION.SDK_INT >= 33) {
+                i.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+            } else {
+                i.getParcelableArrayListExtra(Intent.EXTRA_STREAM)
+            }
+            if (list != null) {
+                uris.addAll(list)
+            }
+        }
+    }
+
+    private fun displayName(uri: Uri): String {
+        var name = ""
+        try {
+            val c = contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+            if (c != null) {
+                try {
+                    if (c.moveToFirst()) {
+                        name = c.getString(0) ?: ""
+                    }
+                } finally {
+                    c.close()
+                }
+            }
+        } catch (e: Exception) {
+            // use fallback below
+        }
+        if (name.isBlank()) {
+            name = uri.lastPathSegment ?: "file"
+        }
+        return name
+    }
+
+    private fun say(msg: String) {
+        statusView.text = msg
+        statusView.announceForAccessibility(msg)
+    }
+
+    private fun start() {
+        if (ApiKeyStore.get(this).isBlank()) {
+            say("पहले होम स्क्रीन पर Gemini API Key सेव करें।")
+            return
+        }
+        startBtn.isEnabled = false
+        say("फ़ाइलें ऐप के अंदर सहेजी जा रही हैं, कृपया प्रतीक्षा करें…")
+        val instr = instruction.text.toString().trim()
+        val wantNew = newChatRadio.isChecked
+        val app = applicationContext
+        Thread {
+            try {
+                val jobId = UUID.randomUUID().toString().replace("-", "").take(12)
+                val dir = JobStore.dir(app, jobId)
+                val inputs = ArrayList<JobInput>()
+                if (uris.isEmpty()) {
+                    val f = File(dir, "in_0.txt")
+                    f.writeText(sharedText, Charsets.UTF_8)
+                    inputs.add(JobInput(f.absolutePath, "साझा किया गया पाठ.txt", "text/plain", "text"))
+                } else {
+                    for ((idx, u) in uris.withIndex()) {
+                        val name = displayName(u)
+                        val mime = contentResolver.getType(u) ?: ""
+                        val kind = FileKinds.detect(name, mime)
+                        var ext = FileKinds.ext(name)
+                        if (ext.isEmpty() || ext.length > 6) {
+                            ext = "bin"
+                        }
+                        val dest = File(dir, "in_$idx.$ext")
+                        val ins = contentResolver.openInputStream(u) ?: throw IllegalStateException("फ़ाइल खुल नहीं सकी: $name")
+                        ins.use { input ->
+                            FileOutputStream(dest).use { out -> input.copyTo(out) }
+                        }
+                        inputs.add(JobInput(dest.absolutePath, name, mime, kind))
+                    }
+                }
+                var chatId = Prefs.lastChat(app)
+                if (wantNew || chatId.isEmpty() || ChatStore.load(app, chatId) == null) {
+                    chatId = ChatStore.create(app).id
+                }
+                val job = Job(jobId, chatId, instr, inputs, System.currentTimeMillis())
+                JobStore.save(app, job)
+                val label = inputs.joinToString(", ") { it.name }
+                var userText = "साझा की गई सामग्री प्रोसेस करो: $label"
+                if (instr.isNotEmpty()) {
+                    userText += "\nनिर्देश: $instr"
+                }
+                ChatStore.addMessage(app, chatId, Msg("user", userText))
+                Prefs.setLastChat(app, chatId)
+                ProcessingService.start(app, jobId)
+                runOnUiThread {
+                    val i = Intent(this, ChatActivity::class.java)
+                    i.putExtra("chat_id", chatId)
+                    startActivity(i)
+                    finish()
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    startBtn.isEnabled = true
+                    say("शुरू नहीं हो सका: " + (e.message ?: e.toString()))
+                }
+            }
+        }.start()
+    }
+}
+@@@END

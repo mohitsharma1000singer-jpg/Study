@@ -1,0 +1,551 @@
+@@@BUNDLE PART 1/4
+@@@FILE: settings.gradle
+pluginManagement {
+    repositories {
+        google()
+        mavenCentral()
+        gradlePluginPortal()
+    }
+}
+dependencyResolutionManagement {
+    repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+    repositories {
+        google()
+        mavenCentral()
+    }
+}
+rootProject.name = "AIStudy"
+include ':app'
+@@@END
+@@@FILE: build.gradle
+plugins {
+    id 'com.android.application' version '8.5.2' apply false
+    id 'org.jetbrains.kotlin.android' version '1.9.24' apply false
+}
+@@@END
+@@@FILE: gradle.properties
+org.gradle.jvmargs=-Xmx3072m -Dfile.encoding=UTF-8
+android.nonTransitiveRClass=true
+kotlin.code.style=official
+@@@END
+@@@FILE: app/build.gradle
+plugins {
+    id 'com.android.application'
+    id 'org.jetbrains.kotlin.android'
+}
+
+android {
+    namespace 'com.mohit.aistudy'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId "com.mohit.aistudy"
+        minSdk 26
+        targetSdk 34
+        versionCode 1
+        versionName "1.0"
+    }
+
+    signingConfigs {
+        debug {
+            storeFile file('../keystore/debug.keystore')
+            storePassword 'android'
+            keyAlias 'androiddebugkey'
+            keyPassword 'android'
+        }
+    }
+
+    buildTypes {
+        debug {
+            signingConfig signingConfigs.debug
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    kotlinOptions {
+        jvmTarget = '17'
+    }
+
+    lint {
+        abortOnError false
+        checkReleaseBuilds false
+    }
+}
+@@@END
+@@@FILE: app/src/main/AndroidManifest.xml
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+
+    <application
+        android:allowBackup="false"
+        android:icon="@drawable/ic_launcher"
+        android:label="@string/app_name"
+        android:theme="@android:style/Theme.Material.Light.NoActionBar"
+        android:usesCleartextTraffic="false">
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <activity
+            android:name=".ChatActivity"
+            android:exported="false"
+            android:windowSoftInputMode="adjustResize" />
+
+        <activity
+            android:name=".ShareReceiverActivity"
+            android:exported="true"
+            android:label="AI स्टडी चैट में खोलें"
+            android:windowSoftInputMode="adjustResize">
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="*/*" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="*/*" />
+            </intent-filter>
+        </activity>
+
+        <service
+            android:name=".ProcessingService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+    </application>
+</manifest>
+@@@END
+@@@FILE: app/src/main/res/values/strings.xml
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">AI स्टडी चैट</string>
+</resources>
+@@@END
+@@@FILE: app/src/main/res/drawable/ic_launcher.xml
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:fillColor="#1565C0"
+        android:pathData="M0,0h108v108h-108z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M30,34h48v8h-48z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M30,50h48v8h-48z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M30,66h32v8h-32z" />
+</vector>
+@@@END
+@@@FILE: app/src/main/java/com/mohit/aistudy/Util.kt
+package com.mohit.aistudy
+
+import android.content.Context
+import android.graphics.Typeface
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.util.TypedValue
+import android.view.View
+import android.widget.Button
+import android.widget.TextView
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
+
+object Ui {
+    fun dp(ctx: Context, v: Int): Int = (v * ctx.resources.displayMetrics.density + 0.5f).toInt()
+
+    fun heading(ctx: Context, text: String): TextView {
+        val t = TextView(ctx)
+        t.text = text
+        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f)
+        t.setTypeface(t.typeface, Typeface.BOLD)
+        t.setPadding(dp(ctx, 12), dp(ctx, 12), dp(ctx, 12), dp(ctx, 6))
+        if (Build.VERSION.SDK_INT >= 28) {
+            t.isAccessibilityHeading = true
+        }
+        return t
+    }
+
+    fun label(ctx: Context, text: String): TextView {
+        val t = TextView(ctx)
+        t.text = text
+        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+        t.setPadding(dp(ctx, 12), dp(ctx, 6), dp(ctx, 12), dp(ctx, 6))
+        return t
+    }
+
+    fun button(ctx: Context, text: String, onClick: () -> Unit): Button {
+        val b = Button(ctx)
+        b.text = text
+        b.isAllCaps = false
+        b.setOnClickListener { onClick() }
+        return b
+    }
+
+    fun live(t: TextView) {
+        t.accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+    }
+}
+
+fun fmtTime(t: Long): String {
+    return SimpleDateFormat("dd MMM yyyy, HH:mm", Locale.getDefault()).format(Date(t))
+}
+
+/** Chat / job progress events delivered on the main thread. */
+object Events {
+    fun interface Listener {
+        fun on(chatId: String, status: String, changed: Boolean)
+    }
+
+    private val handler = Handler(Looper.getMainLooper())
+    private val listeners = CopyOnWriteArrayList<Listener>()
+    val busy = ConcurrentHashMap<String, String>()
+
+    fun add(l: Listener) {
+        listeners.add(l)
+    }
+
+    fun remove(l: Listener) {
+        listeners.remove(l)
+    }
+
+    fun progress(chatId: String, text: String) {
+        busy[chatId] = text
+        post(chatId, text, false)
+    }
+
+    fun finish(chatId: String, text: String) {
+        busy.remove(chatId)
+        post(chatId, text, true)
+    }
+
+    private fun post(chatId: String, text: String, changed: Boolean) {
+        handler.post {
+            for (l in listeners) {
+                l.on(chatId, text, changed)
+            }
+        }
+    }
+}
+
+/** Removes markdown symbols so a screen reader does not read them aloud. */
+object Md {
+    private val tableSep = Regex("[|\\-:\\s]")
+    private val headPrefix = Regex("^\\s*#{1,6}\\s*")
+    private val bulletPrefix = Regex("^(\\s*)[*+]\\s+")
+
+    fun clean(s: String): String {
+        val out = StringBuilder()
+        for (raw in s.split("\n")) {
+            var line = raw
+            val t = line.trim()
+            if (t.startsWith("|")) {
+                if (t.replace(tableSep, "").isEmpty()) {
+                    continue
+                }
+                line = t.trim('|').split("|").joinToString(" ; ") { it.trim() }
+            }
+            line = line.replace(headPrefix, "")
+            line = bulletPrefix.replace(line) { m -> m.groupValues[1] + "- " }
+            line = line.replace("**", "").replace("__", "").replace("`", "").replace("*", "")
+            out.append(line).append("\n")
+        }
+        return out.toString().trim()
+    }
+}
+
+object Prefs {
+    private fun p(ctx: Context) = ctx.getSharedPreferences("settings", Context.MODE_PRIVATE)
+
+    fun lastChat(ctx: Context): String = p(ctx).getString("last_chat", "") ?: ""
+
+    fun setLastChat(ctx: Context, id: String) {
+        p(ctx).edit().putString("last_chat", id).apply()
+    }
+}
+@@@END
+@@@FILE: app/src/main/java/com/mohit/aistudy/SecureStore.kt
+package com.mohit.aistudy
+
+import android.content.Context
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.util.Base64
+import java.security.KeyStore
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
+
+/** AES-GCM encryption with a key that lives inside the Android Keystore. */
+object SecureStore {
+    private const val ALIAS = "aistudy_api_key"
+
+    private fun key(): SecretKey {
+        val ks = KeyStore.getInstance("AndroidKeyStore")
+        ks.load(null)
+        val existing = ks.getKey(ALIAS, null)
+        if (existing is SecretKey) {
+            return existing
+        }
+        val kg = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+        val spec = KeyGenParameterSpec.Builder(
+            ALIAS,
+            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+        )
+            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+            .setKeySize(256)
+            .build()
+        kg.init(spec)
+        return kg.generateKey()
+    }
+
+    fun encrypt(plain: String): String {
+        val c = Cipher.getInstance("AES/GCM/NoPadding")
+        c.init(Cipher.ENCRYPT_MODE, key())
+        val iv = c.iv
+        val ct = c.doFinal(plain.toByteArray(Charsets.UTF_8))
+        return Base64.encodeToString(iv, Base64.NO_WRAP) + ":" + Base64.encodeToString(ct, Base64.NO_WRAP)
+    }
+
+    fun decrypt(stored: String): String {
+        val parts = stored.split(":")
+        if (parts.size != 2) {
+            return ""
+        }
+        val iv = Base64.decode(parts[0], Base64.NO_WRAP)
+        val ct = Base64.decode(parts[1], Base64.NO_WRAP)
+        val c = Cipher.getInstance("AES/GCM/NoPadding")
+        c.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, iv))
+        return String(c.doFinal(ct), Charsets.UTF_8)
+    }
+}
+
+object ApiKeyStore {
+    private fun p(ctx: Context) = ctx.getSharedPreferences("settings", Context.MODE_PRIVATE)
+
+    fun get(ctx: Context): String {
+        val s = p(ctx).getString("api_key_enc", "") ?: ""
+        if (s.isBlank()) {
+            return ""
+        }
+        return try {
+            SecureStore.decrypt(s)
+        } catch (e: Exception) {
+            ""
+        }
+    }
+
+    fun set(ctx: Context, key: String) {
+        p(ctx).edit().putString("api_key_enc", SecureStore.encrypt(key.trim())).apply()
+    }
+
+    fun clear(ctx: Context) {
+        p(ctx).edit().remove("api_key_enc").apply()
+    }
+
+    fun masked(ctx: Context): String {
+        val k = get(ctx)
+        if (k.isBlank()) {
+            return "सेव नहीं है"
+        }
+        return "सेव है (अंतिम 4 अक्षर: " + k.takeLast(4) + ")"
+    }
+}
+@@@END
+@@@FILE: app/src/main/java/com/mohit/aistudy/Store.kt
+package com.mohit.aistudy
+
+import android.content.Context
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.util.UUID
+
+class Msg(
+    val role: String,
+    val text: String,
+    val model: String = "",
+    val time: Long = System.currentTimeMillis(),
+    val attach: String = ""
+)
+
+class Chat(val id: String) {
+    var title: String = "नई चैट"
+    var created: Long = System.currentTimeMillis()
+    var updated: Long = created
+    var memory: String = ""
+    var summaryUpTo: Int = 0
+    val messages = ArrayList<Msg>()
+}
+
+class ChatInfo(val id: String, val title: String, val updated: Long, val count: Int)
+
+/** Every chat lives in its own JSON file inside the app's internal storage. */
+object ChatStore {
+    private fun dir(ctx: Context): File {
+        val d = File(ctx.filesDir, "chats")
+        if (!d.exists()) {
+            d.mkdirs()
+        }
+        return d
+    }
+
+    private fun writeAtomic(f: File, text: String) {
+        val tmp = File(f.parentFile, f.name + ".tmp")
+        tmp.writeText(text, Charsets.UTF_8)
+        if (!tmp.renameTo(f)) {
+            f.writeText(text, Charsets.UTF_8)
+            tmp.delete()
+        }
+    }
+
+    @Synchronized
+    fun create(ctx: Context): Chat {
+        val c = Chat(UUID.randomUUID().toString().replace("-", "").take(12))
+        save(ctx, c)
+        return c
+    }
+
+    @Synchronized
+    fun save(ctx: Context, c: Chat) {
+        val o = JSONObject()
+        o.put("id", c.id)
+        o.put("title", c.title)
+        o.put("created", c.created)
+        o.put("updated", c.updated)
+        o.put("memory", c.memory)
+        o.put("summaryUpTo", c.summaryUpTo)
+        val arr = JSONArray()
+        for (m in c.messages) {
+            val mo = JSONObject()
+            mo.put("role", m.role)
+            mo.put("text", m.text)
+            mo.put("model", m.model)
+            mo.put("time", m.time)
+            mo.put("attach", m.attach)
+            arr.put(mo)
+        }
+        o.put("messages", arr)
+        writeAtomic(File(dir(ctx), c.id + ".json"), o.toString())
+        val meta = JSONObject()
+        meta.put("id", c.id)
+        meta.put("title", c.title)
+        meta.put("updated", c.updated)
+        meta.put("count", c.messages.size)
+        writeAtomic(File(dir(ctx), c.id + ".meta"), meta.toString())
+    }
+
+    @Synchronized
+    fun load(ctx: Context, id: String): Chat? {
+        val f = File(dir(ctx), "$id.json")
+        if (!f.exists()) {
+            return null
+        }
+        return try {
+            val o = JSONObject(f.readText(Charsets.UTF_8))
+            val c = Chat(o.getString("id"))
+            c.title = o.optString("title", "चैट")
+            c.created = o.optLong("created", 0L)
+            c.updated = o.optLong("updated", 0L)
+            c.memory = o.optString("memory", "")
+            c.summaryUpTo = o.optInt("summaryUpTo", 0)
+            val arr = o.optJSONArray("messages") ?: JSONArray()
+            for (i in 0 until arr.length()) {
+                val mo = arr.getJSONObject(i)
+                c.messages.add(
+                    Msg(
+                        mo.optString("role", "user"),
+                        mo.optString("text", ""),
+                        mo.optString("model", ""),
+                        mo.optLong("time", 0L),
+                        mo.optString("attach", "")
+                    )
+                )
+            }
+            c
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    /** Load, modify and save one chat atomically (safe against the background service). */
+    @Synchronized
+    fun update(ctx: Context, id: String, block: (Chat) -> Unit): Chat? {
+        val c = load(ctx, id) ?: return null
+        block(c)
+        save(ctx, c)
+        return c
+    }
+
+    @Synchronized
+    fun addMessage(ctx: Context, id: String, m: Msg): Chat? {
+        return update(ctx, id) { chat ->
+            chat.messages.add(m)
+            chat.updated = System.currentTimeMillis()
+            if (m.role == "user") {
+                var users = 0
+                for (x in chat.messages) {
+                    if (x.role == "user") {
+                        users++
+                    }
+                }
+                if (users == 1) {
+                    chat.title = m.text.trim().replace("\n", " ").take(40)
+                }
+            }
+        }
+    }
+
+    @Synchronized
+    fun list(ctx: Context): List<ChatInfo> {
+        val out = ArrayList<ChatInfo>()
+        val files = dir(ctx).listFiles() ?: return out
+        for (f in files) {
+            if (!f.name.endsWith(".meta")) {
+                continue
+            }
+            try {
+                val o = JSONObject(f.readText(Charsets.UTF_8))
+                out.add(ChatInfo(o.getString("id"), o.optString("title", "चैट"), o.optLong("updated", 0L), o.optInt("count", 0)))
+            } catch (e: Exception) {
+                // skip a damaged meta file
+            }
+        }
+        out.sortByDescending { it.updated }
+        return out
+    }
+
+    @Synchronized
+    fun delete(ctx: Context, id: String) {
+        File(dir(ctx), "$id.json").delete()
+        File(dir(ctx), "$id.meta").delete()
+    }
+}
+@@@END

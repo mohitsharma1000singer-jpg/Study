@@ -1,0 +1,735 @@
+@@@BUNDLE PART 3/4
+@@@FILE: app/src/main/java/com/mohit/aistudy/MainActivity.kt
+package com.mohit.aistudy
+
+import android.Manifest
+import android.app.Activity
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
+import android.os.Bundle
+import android.text.InputType
+import android.view.View
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+
+class MainActivity : Activity() {
+    private lateinit var keyField: EditText
+    private lateinit var keyStatus: TextView
+    private lateinit var statusView: TextView
+    private lateinit var jobBox: LinearLayout
+    private lateinit var listBox: LinearLayout
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        title = "AI स्टडी चैट"
+
+        val scroll = ScrollView(this)
+        val root = LinearLayout(this)
+        root.orientation = LinearLayout.VERTICAL
+        scroll.addView(root)
+
+        root.addView(Ui.heading(this, "AI स्टडी चैट"))
+
+        statusView = Ui.label(this, "")
+        Ui.live(statusView)
+        root.addView(statusView)
+
+        root.addView(Ui.heading(this, "Gemini API Key"))
+        keyStatus = Ui.label(this, "")
+        root.addView(keyStatus)
+
+        keyField = EditText(this)
+        keyField.hint = "यहाँ अपनी Gemini API Key चिपकाएँ"
+        keyField.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+        keyField.contentDescription = "Gemini API Key लिखने का खाना"
+        root.addView(keyField)
+
+        root.addView(Ui.button(this, "API Key सेव करें या बदलें") { saveKey() })
+        root.addView(Ui.button(this, "API Key और मॉडल की जाँच करें") { checkKey() })
+        root.addView(Ui.button(this, "सेव की हुई API Key हटाएँ") { removeKey() })
+
+        root.addView(Ui.heading(this, "चैट"))
+        root.addView(Ui.button(this, "नई चैट शुरू करें") { newChat() })
+
+        jobBox = LinearLayout(this)
+        jobBox.orientation = LinearLayout.VERTICAL
+        root.addView(jobBox)
+
+        root.addView(Ui.heading(this, "पुरानी चैट"))
+        listBox = LinearLayout(this)
+        listBox.orientation = LinearLayout.VERTICAL
+        root.addView(listBox)
+
+        root.addView(
+            Ui.label(
+                this,
+                "ऑडियो, वीडियो, PDF या टेक्स्ट प्रोसेस करने के लिए उसे किसी भी ऐप (जैसे WhatsApp या Files) से शेयर करें और शेयर मेनू में \"AI स्टडी चैट\" चुनें।"
+            )
+        )
+
+        setContentView(scroll)
+
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        keyStatus.text = "स्थिति: " + ApiKeyStore.masked(this)
+        refreshJobs()
+        refreshChats()
+    }
+
+    private fun say(msg: String) {
+        statusView.text = msg
+        statusView.announceForAccessibility(msg)
+    }
+
+    private fun saveKey() {
+        val k = keyField.text.toString().trim()
+        if (k.length < 20) {
+            say("API Key बहुत छोटी लगती है। कृपया पूरी Key फिर से चिपकाएँ।")
+            return
+        }
+        try {
+            ApiKeyStore.set(this, k)
+            keyField.setText("")
+            keyStatus.text = "स्थिति: " + ApiKeyStore.masked(this)
+            say("API Key सेव हो गई।")
+        } catch (e: Exception) {
+            say("API Key सेव नहीं हो सकी: " + e.message)
+        }
+    }
+
+    private fun removeKey() {
+        ApiKeyStore.clear(this)
+        keyStatus.text = "स्थिति: " + ApiKeyStore.masked(this)
+        say("API Key हटा दी गई।")
+    }
+
+    private fun checkKey() {
+        val key = ApiKeyStore.get(this)
+        if (key.isBlank()) {
+            say("पहले API Key सेव करें।")
+            return
+        }
+        say("जाँच हो रही है…")
+        Thread {
+            val result = try {
+                val all = Gemini.listModels(key)
+                val ranked = Gemini.rank(all)
+                if (ranked.isEmpty()) {
+                    "Key सही है, पर कोई उपयुक्त Gemini मॉडल नहीं मिला। कुल मॉडल: " + all.size
+                } else {
+                    "Key सही है। सबसे अच्छा उपलब्ध मॉडल: " + ranked[0] + "। कुल उपयुक्त मॉडल: " + ranked.size
+                }
+            } catch (e: Exception) {
+                "जाँच विफल: " + (e.message ?: e.toString())
+            }
+            runOnUiThread { say(result) }
+        }.start()
+    }
+
+    private fun newChat() {
+        val c = ChatStore.create(this)
+        val i = Intent(this, ChatActivity::class.java)
+        i.putExtra("chat_id", c.id)
+        startActivity(i)
+    }
+
+    private fun refreshJobs() {
+        jobBox.removeAllViews()
+        for (j in JobStore.unfinished(this)) {
+            if (ProcessingService.isRunning(j.id)) {
+                jobBox.addView(Ui.label(this, "फ़ाइल प्रोसेसिंग चल रही है। प्रगति उसी चैट में दिखेगी।"))
+                continue
+            }
+            val first = if (j.inputs.isNotEmpty()) j.inputs[0].name else "कार्य"
+            jobBox.addView(Ui.button(this, "अधूरा कार्य जारी रखें: $first") {
+                ProcessingService.start(this, j.id)
+                val i = Intent(this, ChatActivity::class.java)
+                i.putExtra("chat_id", j.chatId)
+                startActivity(i)
+            })
+        }
+    }
+
+    private fun refreshChats() {
+        listBox.removeAllViews()
+        val chats = ChatStore.list(this)
+        if (chats.isEmpty()) {
+            listBox.addView(Ui.label(this, "अभी कोई चैट नहीं है।"))
+            return
+        }
+        var shown = 0
+        for (c in chats) {
+            if (shown >= 40) {
+                listBox.addView(Ui.label(this, "सिर्फ़ सबसे नई 40 चैट दिखाई गई हैं।"))
+                break
+            }
+            val b = Ui.button(this, c.title + " — " + fmtTime(c.updated)) {
+                val i = Intent(this, ChatActivity::class.java)
+                i.putExtra("chat_id", c.id)
+                startActivity(i)
+            }
+            listBox.addView(b)
+            shown++
+        }
+    }
+}
+@@@END
+@@@FILE: app/src/main/java/com/mohit/aistudy/ChatActivity.kt
+package com.mohit.aistudy
+
+import android.app.Activity
+import android.app.AlertDialog
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.graphics.Color
+import android.os.Bundle
+import android.text.InputType
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.widget.BaseAdapter
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.ListView
+import android.widget.TextView
+
+class ChatActivity : Activity() {
+    private lateinit var chatId: String
+    private lateinit var titleView: TextView
+    private lateinit var statusView: TextView
+    private lateinit var list: ListView
+    private lateinit var input: EditText
+    private val items = ArrayList<Msg>()
+
+    private val adapter = object : BaseAdapter() {
+        override fun getCount(): Int = items.size
+        override fun getItem(position: Int): Any = items[position]
+        override fun getItemId(position: Int): Long = position.toLong()
+        override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View {
+            val tv = (convertView as? TextView) ?: TextView(this@ChatActivity)
+            tv.setPadding(Ui.dp(this@ChatActivity, 12), Ui.dp(this@ChatActivity, 10), Ui.dp(this@ChatActivity, 12), Ui.dp(this@ChatActivity, 10))
+            tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            val m = items[position]
+            val who = when (m.role) {
+                "user" -> "आप"
+                "error" -> "त्रुटि"
+                else -> "AI"
+            }
+            var body = Md.clean(m.text)
+            if (body.length > 100000) {
+                body = body.take(100000) + "\n…[बहुत लंबा पाठ; आगे का भाग यहाँ नहीं दिखाया गया]"
+            }
+            val suffix = if (m.role == "assistant" && m.model.isNotEmpty()) "\n(मॉडल: " + m.model + ")" else ""
+            tv.text = who + ":\n" + body + suffix
+            when (m.role) {
+                "user" -> tv.setBackgroundColor(Color.parseColor("#E3F2FD"))
+                "error" -> tv.setBackgroundColor(Color.parseColor("#FFEBEE"))
+                else -> tv.setBackgroundColor(Color.parseColor("#F5F5F5"))
+            }
+            tv.setTextColor(Color.BLACK)
+            return tv
+        }
+    }
+
+    private val listener = Events.Listener { id, st, changed ->
+        if (id == chatId) {
+            if (changed) {
+                reload()
+            }
+            showStatus(st)
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        val given = intent.getStringExtra("chat_id")
+        chatId = if (given != null && ChatStore.load(this, given) != null) given else ChatStore.create(this).id
+        Prefs.setLastChat(this, chatId)
+
+        val root = LinearLayout(this)
+        root.orientation = LinearLayout.VERTICAL
+
+        val top = LinearLayout(this)
+        top.orientation = LinearLayout.HORIZONTAL
+        val lpBtn = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        top.addView(Ui.button(this, "नई चैट") { newChat() }, lpBtn)
+        top.addView(Ui.button(this, "होम") { finish() }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        top.addView(Ui.button(this, "और विकल्प") { moreMenu() }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        root.addView(top)
+
+        titleView = Ui.heading(this, "चैट")
+        root.addView(titleView)
+
+        statusView = Ui.label(this, "")
+        Ui.live(statusView)
+        root.addView(statusView)
+
+        list = ListView(this)
+        list.adapter = adapter
+        list.transcriptMode = ListView.TRANSCRIPT_MODE_NORMAL
+        list.divider = null
+        list.setOnItemClickListener { _, _, position, _ ->
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            cm.setPrimaryClip(ClipData.newPlainText("message", items[position].text))
+            showStatus("यह संदेश कॉपी हो गया।")
+        }
+        root.addView(list, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+
+        val bottom = LinearLayout(this)
+        bottom.orientation = LinearLayout.HORIZONTAL
+        bottom.gravity = Gravity.BOTTOM
+        input = EditText(this)
+        input.hint = "अपना संदेश लिखें"
+        input.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+        input.minLines = 1
+        input.maxLines = 6
+        bottom.addView(input, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        bottom.addView(Ui.button(this, "भेजें") { send() }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        root.addView(bottom)
+
+        setContentView(root)
+
+        val pre = intent.getStringExtra("prefill")
+        if (pre != null) {
+            input.setText(pre)
+        }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        Events.add(listener)
+        reload()
+        showStatus(Events.busy[chatId] ?: "")
+    }
+
+    override fun onStop() {
+        Events.remove(listener)
+        super.onStop()
+    }
+
+    private fun showStatus(text: String) {
+        statusView.text = text
+        if (text.isNotEmpty()) {
+            statusView.announceForAccessibility(text)
+        }
+    }
+
+    private fun reload() {
+        val c = ChatStore.load(this, chatId) ?: return
+        titleView.text = c.title
+        items.clear()
+        items.addAll(c.messages)
+        adapter.notifyDataSetChanged()
+        if (items.isNotEmpty()) {
+            list.setSelection(items.size - 1)
+        }
+    }
+
+    private fun send() {
+        val text = input.text.toString().trim()
+        if (text.isEmpty()) {
+            showStatus("पहले संदेश लिखें।")
+            return
+        }
+        if (ApiKeyStore.get(this).isBlank()) {
+            showStatus("पहले होम स्क्रीन पर Gemini API Key सेव करें।")
+            return
+        }
+        if (!ChatEngine.inflight.add(chatId)) {
+            showStatus("पिछला उत्तर अभी आ रहा है, कृपया प्रतीक्षा करें।")
+            return
+        }
+        ChatStore.addMessage(this, chatId, Msg("user", text))
+        input.setText("")
+        reload()
+        showStatus("उत्तर तैयार हो रहा है…")
+        val app = applicationContext
+        val id = chatId
+        Thread { ChatEngine.reply(app, id) }.start()
+    }
+
+    private fun newChat() {
+        val c = ChatStore.create(this)
+        val i = Intent(this, ChatActivity::class.java)
+        i.putExtra("chat_id", c.id)
+        startActivity(i)
+        finish()
+    }
+
+    private fun moreMenu() {
+        val opts = arrayOf("इस चैट को टेक्स्ट फ़ाइल में सहेजें (Downloads)", "यह चैट हटाएँ")
+        AlertDialog.Builder(this)
+            .setTitle("और विकल्प")
+            .setItems(opts) { _, which ->
+                if (which == 0) {
+                    exportChat()
+                } else {
+                    confirmDelete()
+                }
+            }
+            .show()
+    }
+
+    private fun exportChat() {
+        val c = ChatStore.load(this, chatId) ?: return
+        val sb = StringBuilder()
+        sb.append(c.title).append("\n\n")
+        for (m in c.messages) {
+            val who = when (m.role) {
+                "user" -> "आप"
+                "error" -> "त्रुटि"
+                else -> "AI"
+            }
+            sb.append(who).append(":\n").append(m.text).append("\n\n")
+        }
+        val name = "AIStudy_chat_" + System.currentTimeMillis() + ".txt"
+        val saved = Exporter.saveText(this, name, sb.toString())
+        if (saved.isEmpty()) {
+            showStatus("फ़ाइल सहेजी नहीं जा सकी।")
+        } else {
+            showStatus("चैट सहेजी गई: $saved")
+        }
+    }
+
+    private fun confirmDelete() {
+        AlertDialog.Builder(this)
+            .setTitle("चैट हटाएँ")
+            .setMessage("यह चैट और उसका पूरा इतिहास हमेशा के लिए हट जाएगा। क्या आप निश्चित हैं?")
+            .setPositiveButton("हाँ, हटाएँ") { _, _ ->
+                ChatStore.delete(this, chatId)
+                finish()
+            }
+            .setNegativeButton("रद्द करें", null)
+            .show()
+    }
+}
+@@@END
+@@@FILE: app/src/main/java/com/mohit/aistudy/Jobs.kt
+package com.mohit.aistudy
+
+import android.content.ContentValues
+import android.content.Context
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+
+class JobInput(val path: String, val name: String, val mime: String, val kind: String)
+
+class Job(
+    val id: String,
+    val chatId: String,
+    val instruction: String,
+    val inputs: List<JobInput>,
+    val created: Long
+) {
+    var status: String = "pending"
+    var error: String = ""
+}
+
+/** Jobs (shared files being processed) are stored in internal storage so they can be resumed. */
+object JobStore {
+    fun root(ctx: Context): File {
+        val d = File(ctx.filesDir, "jobs")
+        if (!d.exists()) {
+            d.mkdirs()
+        }
+        return d
+    }
+
+    fun dir(ctx: Context, id: String): File {
+        val d = File(root(ctx), id)
+        if (!d.exists()) {
+            d.mkdirs()
+        }
+        return d
+    }
+
+    @Synchronized
+    fun save(ctx: Context, j: Job) {
+        val o = JSONObject()
+        o.put("id", j.id)
+        o.put("chatId", j.chatId)
+        o.put("instruction", j.instruction)
+        o.put("created", j.created)
+        o.put("status", j.status)
+        o.put("error", j.error)
+        val arr = JSONArray()
+        for (i in j.inputs) {
+            val io = JSONObject()
+            io.put("path", i.path)
+            io.put("name", i.name)
+            io.put("mime", i.mime)
+            io.put("kind", i.kind)
+            arr.put(io)
+        }
+        o.put("inputs", arr)
+        File(dir(ctx, j.id), "job.json").writeText(o.toString(), Charsets.UTF_8)
+    }
+
+    @Synchronized
+    fun load(ctx: Context, id: String): Job? {
+        val f = File(File(root(ctx), id), "job.json")
+        if (!f.exists()) {
+            return null
+        }
+        return try {
+            val o = JSONObject(f.readText(Charsets.UTF_8))
+            val arr = o.getJSONArray("inputs")
+            val ins = ArrayList<JobInput>()
+            for (k in 0 until arr.length()) {
+                val io = arr.getJSONObject(k)
+                ins.add(JobInput(io.getString("path"), io.getString("name"), io.optString("mime", ""), io.getString("kind")))
+            }
+            val j = Job(o.getString("id"), o.getString("chatId"), o.optString("instruction", ""), ins, o.optLong("created", 0L))
+            j.status = o.optString("status", "pending")
+            j.error = o.optString("error", "")
+            j
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    fun unfinished(ctx: Context): List<Job> {
+        val out = ArrayList<Job>()
+        val dirs = root(ctx).listFiles() ?: return out
+        for (d in dirs) {
+            if (!d.isDirectory) {
+                continue
+            }
+            val j = load(ctx, d.name) ?: continue
+            if (j.status != "done") {
+                out.add(j)
+            }
+        }
+        return out
+    }
+
+    fun deleteInputs(j: Job) {
+        for (i in j.inputs) {
+            try {
+                File(i.path).delete()
+            } catch (e: Exception) {
+                // ignore
+            }
+        }
+    }
+}
+
+object FileKinds {
+    private val audioExt = setOf("mp3", "wav", "m4a", "aac", "ogg", "opus", "oga", "flac", "amr", "aiff")
+    private val videoExt = setOf("mp4", "mkv", "webm", "mov", "avi", "3gp", "mpeg", "mpg", "flv", "wmv")
+    private val imageExt = setOf("jpg", "jpeg", "png", "webp")
+    private val textExt = setOf("txt", "md", "csv", "json", "html", "htm", "xml", "srt", "vtt", "log")
+
+    fun ext(name: String): String = name.substringAfterLast('.', "").lowercase()
+
+    fun detect(name: String, mime: String?): String {
+        val m = (mime ?: "").lowercase()
+        val e = ext(name)
+        return when {
+            m == "application/pdf" || e == "pdf" -> "pdf"
+            m.startsWith("audio/") || audioExt.contains(e) -> "audio"
+            m.startsWith("video/") || videoExt.contains(e) -> "video"
+            m.startsWith("image/") || imageExt.contains(e) -> "image"
+            m.startsWith("text/") || textExt.contains(e) -> "text"
+            else -> "other"
+        }
+    }
+
+    /** The MIME type Gemini understands for this file. */
+    fun apiMime(kind: String, name: String, mime: String): String {
+        val e = ext(name)
+        if (kind == "audio") {
+            return when (e) {
+                "mp3" -> "audio/mp3"
+                "wav" -> "audio/wav"
+                "m4a", "aac" -> "audio/aac"
+                "ogg", "opus", "oga" -> "audio/ogg"
+                "flac" -> "audio/flac"
+                "aiff" -> "audio/aiff"
+                else -> if (mime.startsWith("audio/")) mime else "audio/mp3"
+            }
+        }
+        if (kind == "video") {
+            return when (e) {
+                "mp4" -> "video/mp4"
+                "mov" -> "video/mov"
+                "webm" -> "video/webm"
+                "avi" -> "video/avi"
+                "3gp" -> "video/3gpp"
+                "mpg", "mpeg" -> "video/mpeg"
+                "flv" -> "video/x-flv"
+                "wmv" -> "video/wmv"
+                else -> if (mime.startsWith("video/")) mime else "video/mp4"
+            }
+        }
+        if (kind == "image") {
+            return when (e) {
+                "png" -> "image/png"
+                "webp" -> "image/webp"
+                else -> "image/jpeg"
+            }
+        }
+        return if (mime.isNotEmpty()) mime else "application/octet-stream"
+    }
+}
+
+object Exporter {
+    /** Saves a text file in the public Downloads folder. Returns a readable location or "". */
+    fun saveText(ctx: Context, name: String, text: String): String {
+        return try {
+            if (Build.VERSION.SDK_INT >= 29) {
+                val v = ContentValues()
+                v.put(MediaStore.Downloads.DISPLAY_NAME, name)
+                v.put(MediaStore.Downloads.MIME_TYPE, "text/plain")
+                v.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                val uri = ctx.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v)
+                if (uri == null) {
+                    ""
+                } else {
+                    ctx.contentResolver.openOutputStream(uri)?.use { it.write(text.toByteArray(Charsets.UTF_8)) }
+                    "Downloads/$name"
+                }
+            } else {
+                val d = ctx.getExternalFilesDir(null)
+                if (d == null) {
+                    ""
+                } else {
+                    val f = File(d, name)
+                    f.writeText(text, Charsets.UTF_8)
+                    f.absolutePath
+                }
+            }
+        } catch (e: Exception) {
+            ""
+        }
+    }
+}
+@@@END
+@@@FILE: app/src/main/java/com/mohit/aistudy/ProcessingService.kt
+package com.mohit.aistudy
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.os.Build
+import android.os.IBinder
+import android.os.PowerManager
+import java.util.concurrent.ConcurrentHashMap
+
+/** Foreground service: keeps long chunk-and-merge jobs alive even when the app is in the background. */
+class ProcessingService : Service() {
+    companion object {
+        private const val CHANNEL = "aistudy_jobs"
+        private const val NOTIF_ID = 77
+        private val running: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
+        fun isRunning(id: String): Boolean = running.contains(id)
+
+        fun start(ctx: Context, jobId: String) {
+            val i = Intent(ctx, ProcessingService::class.java)
+            i.putExtra("job_id", jobId)
+            if (Build.VERSION.SDK_INT >= 26) {
+                ctx.startForegroundService(i)
+            } else {
+                ctx.startService(i)
+            }
+        }
+    }
+
+    private var wake: PowerManager.WakeLock? = null
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    private fun ensureChannel() {
+        if (Build.VERSION.SDK_INT >= 26) {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            val ch = NotificationChannel(CHANNEL, "फ़ाइल प्रोसेसिंग", NotificationManager.IMPORTANCE_LOW)
+            nm.createNotificationChannel(ch)
+        }
+    }
+
+    private fun build(text: String): Notification {
+        val open = Intent(this, MainActivity::class.java)
+        val pi = PendingIntent.getActivity(this, 0, open, PendingIntent.FLAG_IMMUTABLE)
+        return Notification.Builder(this, CHANNEL)
+            .setContentTitle("AI स्टडी चैट")
+            .setContentText(text)
+            .setSmallIcon(android.R.drawable.stat_sys_download)
+            .setOngoing(true)
+            .setContentIntent(pi)
+            .build()
+    }
+
+    private fun updateNotification(text: String) {
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        nm.notify(NOTIF_ID, build(text))
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        ensureChannel()
+        val n = build("प्रोसेसिंग शुरू हो रही है")
+        if (Build.VERSION.SDK_INT >= 29) {
+            startForeground(NOTIF_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        } else {
+            startForeground(NOTIF_ID, n)
+        }
+        val id = intent?.getStringExtra("job_id")
+        if (id == null || !running.add(id)) {
+            if (running.isEmpty()) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+            }
+            return START_NOT_STICKY
+        }
+        if (wake == null) {
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            val w = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "aistudy:job")
+            w.acquire(6 * 60 * 60 * 1000L)
+            wake = w
+        }
+        val app = applicationContext
+        Thread {
+            try {
+                JobRunner(app, id) { t -> updateNotification(t) }.run()
+            } catch (e: Throwable) {
+                // JobRunner reports its own errors into the chat
+            } finally {
+                running.remove(id)
+                if (running.isEmpty()) {
+                    try {
+                        wake?.release()
+                    } catch (e: Exception) {
+                        // already released
+                    }
+                    wake = null
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                }
+            }
+        }.start()
+        return START_NOT_STICKY
+    }
+}
+@@@END

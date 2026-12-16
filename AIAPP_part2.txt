@@ -1,0 +1,688 @@
+@@@BUNDLE PART 2/4
+@@@FILE: app/src/main/java/com/mohit/aistudy/Gemini.kt
+package com.mohit.aistudy
+
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.io.FileInputStream
+import java.io.IOException
+import java.net.HttpURLConnection
+import java.net.URL
+
+class ApiException(val code: Int, val retryable: Boolean, val fatal: Boolean, message: String) : Exception(message)
+
+class GenResult(val text: String, val model: String)
+
+class FileRef(val name: String, val uri: String, val mime: String)
+
+/**
+ * Gemini REST client with automatic model fallback:
+ * every request starts from the best available model and, if that model is missing,
+ * out of quota or busy, silently moves to the next best one.
+ */
+object Gemini {
+    private const val BASE = "https://generativelanguage.googleapis.com/v1beta"
+    private const val UPLOAD = "https://generativelanguage.googleapis.com/upload/v1beta/files"
+    private const val CACHE_MS = 5 * 60 * 1000L
+
+    private val STATIC_FALLBACK = listOf(
+        "gemini-pro-latest",
+        "gemini-flash-latest",
+        "gemini-2.5-pro",
+        "gemini-2.5-flash",
+        "gemini-2.5-flash-lite",
+        "gemini-2.0-flash",
+        "gemini-2.0-flash-lite"
+    )
+
+    @Volatile private var cached: List<String> = emptyList()
+    @Volatile private var cachedAt = 0L
+    @Volatile private var stale = false
+
+    private class Resp(val code: Int, val body: String)
+
+    private fun request(method: String, url: String, key: String?, body: ByteArray?, readTimeoutMs: Int): Resp {
+        val conn = URL(url).openConnection() as HttpURLConnection
+        try {
+            conn.requestMethod = method
+            conn.connectTimeout = 30000
+            conn.readTimeout = readTimeoutMs
+            if (key != null) {
+                conn.setRequestProperty("x-goog-api-key", key)
+            }
+            if (body != null) {
+                conn.doOutput = true
+                conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                conn.setFixedLengthStreamingMode(body.size)
+                conn.outputStream.use { it.write(body) }
+            }
+            val code = conn.responseCode
+            val stream = if (code >= 400) conn.errorStream else conn.inputStream
+            val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+            return Resp(code, text)
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private fun toApiError(code: Int, body: String): ApiException {
+        var msg = body.take(300)
+        var status = ""
+        try {
+            val e = JSONObject(body).optJSONObject("error")
+            if (e != null) {
+                msg = e.optString("message", msg)
+                status = e.optString("status", "")
+            }
+        } catch (ex: Exception) {
+            // keep raw body text
+        }
+        val keyBad = code == 401 ||
+            (code == 400 && (msg.contains("API key", true) || msg.contains("API_KEY_INVALID") || status == "UNAUTHENTICATED"))
+        val retry = code == 429 || code == 500 || code == 502 || code == 503 || code == 504 || code == 408
+        return ApiException(code, retry, keyBad, "HTTP $code $status: $msg")
+    }
+
+    // ---------------------------------------------------------------- models
+
+    fun listModels(key: String): List<String> {
+        val out = ArrayList<String>()
+        var token = ""
+        for (page in 0 until 5) {
+            var url = "$BASE/models?pageSize=1000"
+            if (token.isNotEmpty()) {
+                url += "&pageToken=$token"
+            }
+            val r = request("GET", url, key, null, 60000)
+            if (r.code >= 400) {
+                throw toApiError(r.code, r.body)
+            }
+            val o = JSONObject(r.body)
+            val arr = o.optJSONArray("models") ?: JSONArray()
+            for (i in 0 until arr.length()) {
+                val m = arr.getJSONObject(i)
+                val methods = m.optJSONArray("supportedGenerationMethods")
+                var ok = false
+                if (methods != null) {
+                    for (j in 0 until methods.length()) {
+                        if (methods.getString(j) == "generateContent") {
+                            ok = true
+                        }
+                    }
+                }
+                if (ok) {
+                    out.add(m.optString("name").removePrefix("models/"))
+                }
+            }
+            token = o.optString("nextPageToken", "")
+            if (token.isEmpty()) {
+                break
+            }
+        }
+        return out
+    }
+
+    private val modelRegex = Regex("^gemini-(\\d+(?:\\.\\d+)?)-(pro|flash-lite|flash)(.*)$")
+    private val badWords = listOf(
+        "tts", "image", "embedding", "live", "audio", "robotics", "computer",
+        "vision", "aqa", "imagen", "veo", "learnlm", "thinking", "customtools", "-8b"
+    )
+
+    private class Cand(val name: String, val ver: Double, val tier: Int, val stable: Boolean)
+
+    /** Best first: higher version, then pro > flash > flash-lite, then stable before preview. */
+    fun rank(names: List<String>): List<String> {
+        val list = ArrayList<Cand>()
+        for (n in names) {
+            val lower = n.lowercase()
+            var bad = false
+            for (w in badWords) {
+                if (lower.contains(w)) {
+                    bad = true
+                }
+            }
+            if (bad) {
+                continue
+            }
+            val m = modelRegex.find(lower) ?: continue
+            val ver = m.groupValues[1].toDoubleOrNull() ?: continue
+            val tier = when (m.groupValues[2]) {
+                "pro" -> 3
+                "flash" -> 2
+                else -> 1
+            }
+            val rest = m.groupValues[3]
+            val stable = !(rest.contains("preview") || rest.contains("exp"))
+            list.add(Cand(n, ver, tier, stable))
+        }
+        list.sortWith(
+            compareByDescending<Cand> { it.ver }
+                .thenByDescending { it.tier }
+                .thenByDescending { it.stable }
+                .thenByDescending { it.name }
+        )
+        return list.map { it.name }
+    }
+
+    fun candidates(key: String, force: Boolean): List<String> {
+        val now = System.currentTimeMillis()
+        if (!force && !stale && cached.isNotEmpty() && now - cachedAt < CACHE_MS) {
+            return cached
+        }
+        var ranked: List<String> = emptyList()
+        try {
+            ranked = rank(listModels(key))
+        } catch (e: ApiException) {
+            if (e.fatal) {
+                throw e
+            }
+        } catch (e: Exception) {
+            // network problem: fall back to the static list below
+        }
+        val all = LinkedHashSet<String>()
+        all.addAll(ranked)
+        all.addAll(STATIC_FALLBACK)
+        val res = all.toList()
+        cached = res
+        cachedAt = if (ranked.isNotEmpty()) now else 0L
+        stale = false
+        return res
+    }
+
+    // ------------------------------------------------------------- generate
+
+    fun textPart(t: String): JSONObject = JSONObject().put("text", t)
+
+    fun inlinePart(mime: String, b64: String): JSONObject =
+        JSONObject().put("inline_data", JSONObject().put("mime_type", mime).put("data", b64))
+
+    fun filePart(mime: String, uri: String): JSONObject =
+        JSONObject().put("file_data", JSONObject().put("mime_type", mime).put("file_uri", uri))
+
+    fun content(role: String, parts: JSONArray): JSONObject =
+        JSONObject().put("role", role).put("parts", parts)
+
+    fun userContents(text: String): JSONArray {
+        val parts = JSONArray().put(textPart(text))
+        return JSONArray().put(content("user", parts))
+    }
+
+    /**
+     * Tries models from best to worst. If every model fails with a temporary problem
+     * (quota / busy server / network) it waits and runs the whole list again.
+     */
+    fun generate(key: String, system: String, contents: JSONArray, status: ((String) -> Unit)? = null): GenResult {
+        var lastErr = "कोई मॉडल उपलब्ध नहीं मिला"
+        val waits = longArrayOf(0L, 15000L, 30000L, 60000L)
+        var announced = false
+        for (round in waits.indices) {
+            if (waits[round] > 0L) {
+                status?.invoke("सभी मॉडल अभी व्यस्त या सीमा पर हैं। " + (waits[round] / 1000) + " सेकंड बाद फिर कोशिश होगी।")
+                Thread.sleep(waits[round])
+            }
+            val cands = candidates(key, round > 0)
+            var retryable = false
+            for (m in cands) {
+                try {
+                    return GenResult(callModel(key, m, system, contents), m)
+                } catch (e: ApiException) {
+                    if (e.fatal) {
+                        throw e
+                    }
+                    if (e.retryable) {
+                        retryable = true
+                    }
+                    if (e.code == 404) {
+                        stale = true
+                    }
+                    lastErr = m + " : " + e.message
+                } catch (e: IOException) {
+                    retryable = true
+                    lastErr = m + " : नेटवर्क त्रुटि: " + e.message
+                }
+                if (!announced) {
+                    announced = true
+                    status?.invoke("सबसे अच्छा मॉडल उपलब्ध नहीं है, अगला मॉडल आज़माया जा रहा है।")
+                }
+            }
+            if (!retryable) {
+                break
+            }
+        }
+        throw ApiException(-1, false, false, "कोई भी मॉडल उत्तर नहीं दे सका। आख़िरी त्रुटि: $lastErr")
+    }
+
+    private class One(val text: String, val finish: String)
+
+    private fun oneCall(key: String, model: String, system: String, contents: JSONArray): One {
+        val body = JSONObject()
+        if (system.isNotBlank()) {
+            val sp = JSONArray().put(textPart(system))
+            body.put("systemInstruction", JSONObject().put("parts", sp))
+        }
+        body.put("contents", contents)
+        body.put("generationConfig", JSONObject().put("temperature", 0.5))
+        val r = request("POST", "$BASE/models/$model:generateContent", key, body.toString().toByteArray(Charsets.UTF_8), 600000)
+        if (r.code >= 400) {
+            throw toApiError(r.code, r.body)
+        }
+        val o = JSONObject(r.body)
+        val cands = o.optJSONArray("candidates")
+        if (cands == null || cands.length() == 0) {
+            val fb = o.optJSONObject("promptFeedback")
+            val br = if (fb != null) fb.optString("blockReason", "") else ""
+            throw ApiException(200, false, false, "उत्तर खाली या अवरुद्ध ($br)")
+        }
+        val c = cands.getJSONObject(0)
+        val finish = c.optString("finishReason", "")
+        val parts = c.optJSONObject("content")?.optJSONArray("parts")
+        val sb = StringBuilder()
+        if (parts != null) {
+            for (i in 0 until parts.length()) {
+                val p = parts.getJSONObject(i)
+                if (!p.optBoolean("thought", false)) {
+                    sb.append(p.optString("text", ""))
+                }
+            }
+        }
+        if (sb.isBlank() && finish != "MAX_TOKENS") {
+            throw ApiException(200, false, false, "खाली उत्तर ($finish)")
+        }
+        return One(sb.toString(), finish)
+    }
+
+    /** One model, with automatic "continue" if the answer is cut by the output limit. */
+    private fun callModel(key: String, model: String, system: String, contents: JSONArray): String {
+        val convo = JSONArray(contents.toString())
+        val sb = StringBuilder()
+        for (i in 0 until 8) {
+            val r = oneCall(key, model, system, convo)
+            sb.append(r.text)
+            if (r.finish != "MAX_TOKENS") {
+                break
+            }
+            if (r.text.isBlank()) {
+                break
+            }
+            convo.put(content("model", JSONArray().put(textPart(r.text))))
+            convo.put(
+                content(
+                    "user",
+                    JSONArray().put(textPart("आपका उत्तर बीच में कट गया। ठीक उसी जगह से आगे लिखिए जहाँ रुके थे। पहले लिखा हुआ कुछ भी दोहराइए मत।"))
+                )
+            )
+        }
+        if (sb.isBlank()) {
+            throw ApiException(200, false, false, "मॉडल ने कोई पाठ नहीं दिया")
+        }
+        return sb.toString()
+    }
+
+    // ------------------------------------------------------------ files API
+
+    fun uploadFile(key: String, file: File, mime: String): FileRef {
+        var last: Exception? = null
+        for (attempt in 0 until 3) {
+            try {
+                return uploadOnce(key, file, mime)
+            } catch (e: ApiException) {
+                if (e.fatal) {
+                    throw e
+                }
+                last = e
+            } catch (e: IOException) {
+                last = e
+            }
+            Thread.sleep(3000L * (attempt + 1))
+        }
+        throw ApiException(-1, false, false, "फ़ाइल अपलोड नहीं हो सकी: " + last?.message)
+    }
+
+    private fun uploadOnce(key: String, file: File, mime: String): FileRef {
+        val len = file.length()
+        var uploadUrl = ""
+        val start = URL(UPLOAD).openConnection() as HttpURLConnection
+        try {
+            start.requestMethod = "POST"
+            start.connectTimeout = 30000
+            start.readTimeout = 60000
+            start.doOutput = true
+            start.setRequestProperty("x-goog-api-key", key)
+            start.setRequestProperty("X-Goog-Upload-Protocol", "resumable")
+            start.setRequestProperty("X-Goog-Upload-Command", "start")
+            start.setRequestProperty("X-Goog-Upload-Header-Content-Length", len.toString())
+            start.setRequestProperty("X-Goog-Upload-Header-Content-Type", mime)
+            start.setRequestProperty("Content-Type", "application/json")
+            val meta = "{\"file\":{\"display_name\":\"upload\"}}".toByteArray(Charsets.UTF_8)
+            start.setFixedLengthStreamingMode(meta.size)
+            start.outputStream.use { it.write(meta) }
+            val code = start.responseCode
+            if (code >= 400) {
+                val t = start.errorStream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+                throw toApiError(code, t)
+            }
+            uploadUrl = start.getHeaderField("X-Goog-Upload-URL") ?: ""
+        } finally {
+            start.disconnect()
+        }
+        if (uploadUrl.isEmpty()) {
+            throw IOException("अपलोड का पता नहीं मिला")
+        }
+
+        var respText = ""
+        val up = URL(uploadUrl).openConnection() as HttpURLConnection
+        try {
+            up.requestMethod = "POST"
+            up.connectTimeout = 30000
+            up.readTimeout = 1800000
+            up.doOutput = true
+            up.setRequestProperty("X-Goog-Upload-Offset", "0")
+            up.setRequestProperty("X-Goog-Upload-Command", "upload, finalize")
+            up.setFixedLengthStreamingMode(len)
+            FileInputStream(file).use { input ->
+                up.outputStream.use { out ->
+                    val buf = ByteArray(65536)
+                    var n = input.read(buf)
+                    while (n > 0) {
+                        out.write(buf, 0, n)
+                        n = input.read(buf)
+                    }
+                }
+            }
+            val code = up.responseCode
+            val stream = if (code >= 400) up.errorStream else up.inputStream
+            respText = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+            if (code >= 400) {
+                throw toApiError(code, respText)
+            }
+        } finally {
+            up.disconnect()
+        }
+
+        val f = JSONObject(respText).getJSONObject("file")
+        val name = f.getString("name")
+        val uri = f.getString("uri")
+        var state = f.optString("state", "ACTIVE")
+        var tries = 0
+        while (state == "PROCESSING" && tries < 120) {
+            Thread.sleep(5000)
+            val r = request("GET", "$BASE/$name", key, null, 60000)
+            if (r.code >= 400) {
+                throw toApiError(r.code, r.body)
+            }
+            state = JSONObject(r.body).optString("state", "ACTIVE")
+            tries++
+        }
+        if (state != "ACTIVE") {
+            throw ApiException(-1, false, false, "फ़ाइल प्रोसेस नहीं हो सकी ($state)")
+        }
+        return FileRef(name, uri, f.optString("mimeType", mime))
+    }
+
+    fun fileAlive(key: String, name: String): Boolean {
+        return try {
+            val r = request("GET", "$BASE/$name", key, null, 30000)
+            r.code == 200 && JSONObject(r.body).optString("state", "") == "ACTIVE"
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    fun deleteFile(key: String, name: String) {
+        try {
+            request("DELETE", "$BASE/$name", key, null, 30000)
+        } catch (e: Exception) {
+            // best effort only
+        }
+    }
+}
+@@@END
+@@@FILE: app/src/main/java/com/mohit/aistudy/ChatEngine.kt
+package com.mohit.aistudy
+
+import android.content.Context
+import org.json.JSONArray
+import java.util.concurrent.ConcurrentHashMap
+
+/** Finds the paragraphs of older messages that are relevant to the new question. */
+object Retriever {
+    private val splitter = Regex("[^\\p{L}\\p{M}\\p{N}]+")
+    private val stop = setOf(
+        "में", "है", "और", "का", "की", "के", "को", "से", "पर", "यह", "वह", "क्या", "कौन", "कैसे",
+        "the", "and", "for", "that", "this", "with", "what", "how", "are", "was", "you"
+    )
+
+    private fun tokens(s: String): Set<String> {
+        val out = HashSet<String>()
+        for (w in s.lowercase().split(splitter)) {
+            if (w.length >= 3 && !stop.contains(w)) {
+                out.add(w)
+            }
+        }
+        return out
+    }
+
+    private class Hit(val score: Int, val text: String)
+
+    fun find(pool: List<Msg>, query: String, maxChars: Int): String {
+        val q = tokens(query)
+        if (q.isEmpty()) {
+            return ""
+        }
+        val need = if (q.size >= 2) 2 else 1
+        val hits = ArrayList<Hit>()
+        for (m in pool) {
+            if (m.role == "error") {
+                continue
+            }
+            for (para in m.text.split("\n\n")) {
+                val p = para.trim()
+                if (p.length < 20) {
+                    continue
+                }
+                val t = tokens(p)
+                var s = 0
+                for (w in q) {
+                    if (t.contains(w)) {
+                        s++
+                    }
+                }
+                if (s >= need) {
+                    hits.add(Hit(s, if (p.length > 1500) p.take(1500) else p))
+                }
+            }
+        }
+        hits.sortByDescending { it.score }
+        val sb = StringBuilder()
+        for (h in hits) {
+            if (sb.length + h.text.length > maxChars) {
+                break
+            }
+            sb.append("- ").append(h.text).append("\n\n")
+        }
+        return sb.toString().trim()
+    }
+}
+
+/**
+ * Builds every chat request from: system rules + rolling memory of old messages
+ * + relevant old paragraphs found in internal storage + the most recent messages.
+ */
+object ChatEngine {
+    private const val TAIL_BUDGET = 60000
+    private const val MSG_CAP = 30000
+    private const val FOLD_BATCH = 45000
+
+    val inflight: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
+    private val SYSTEM_BASE = """
+आप एक विद्वान, धैर्यवान और सटीक AI अध्ययन-सहायक हैं। यूज़र सरकारी प्रतियोगी परीक्षाओं और शिक्षक भर्ती की तैयारी कर रहा है।
+- यूज़र जिस भाषा में लिखे उसी भाषा में उत्तर दें (अधिकतर हिंदी)।
+- उत्तर स्क्रीन रीडर से सुनने के अनुकूल रखें: Markdown के प्रतीक (#, *, **, |, ---) न लिखें, शीर्षक अलग पंक्ति में लिखें, बिंदुओं के लिए "-" या 1., 2. का प्रयोग करें, तालिका की जगह सूची दें।
+- तथ्य, तिथि, नाम और आँकड़े सावधानी से दें; पक्का न हो तो साफ़ बताएँ कि पक्का नहीं है।
+- परीक्षा-उत्तर माँगे जाने पर विषय की बुनियादी समझ, मुख्य बिंदु और आलोचनात्मक मूल्यांकन (सीमाएँ, प्रति-तर्क) भी दें।
+- नीचे दी गई "चैट की स्मृति" और "पुराने संदर्भ" इसी चैट की पुरानी बातचीत से हैं; उनका उपयोग निरंतरता बनाए रखने के लिए करें।
+""".trimIndent()
+
+    private val MEMORY_SYSTEM = "आप एक सावधान नोट-कीपर हैं जो लंबी बातचीत की स्मृति इस तरह लिखते हैं कि कोई महत्वपूर्ण जानकारी न खोए।"
+
+    private class Req(val system: String, val contents: JSONArray)
+
+    private fun clipMid(s: String, cap: Int): String {
+        if (s.length <= cap) {
+            return s
+        }
+        val head = cap * 2 / 3
+        val tail = cap - head
+        return s.take(head) + "\n...[बीच का भाग इस संदर्भ में छोड़ा गया]...\n" + s.takeLast(tail)
+    }
+
+    /** Runs in a background thread. Stores the answer (or an error note) in the chat. */
+    fun reply(app: Context, chatId: String) {
+        try {
+            val key = ApiKeyStore.get(app)
+            if (key.isBlank()) {
+                throw IllegalStateException("पहले होम स्क्रीन पर Gemini API Key सेव करें")
+            }
+            Events.progress(chatId, "उत्तर तैयार हो रहा है…")
+            val chat = ChatStore.load(app, chatId) ?: return
+            val req = buildRequest(app, key, chatId, chat)
+            val res = Gemini.generate(key, req.system, req.contents) { st -> Events.progress(chatId, st) }
+            ChatStore.addMessage(app, chatId, Msg("assistant", res.text, res.model))
+            Events.finish(chatId, "नया उत्तर आ गया। मॉडल: " + res.model)
+        } catch (e: Exception) {
+            ChatStore.addMessage(app, chatId, Msg("error", "त्रुटि: " + (e.message ?: e.toString())))
+            Events.finish(chatId, "त्रुटि हुई: " + (e.message ?: ""))
+        } finally {
+            inflight.remove(chatId)
+        }
+    }
+
+    private fun buildRequest(app: Context, key: String, chatId: String, chat0: Chat): Req {
+        var chat = chat0
+        val n = chat.messages.size
+        var total = 0
+        var tailStart = n
+        while (tailStart > 0) {
+            val m = chat.messages[tailStart - 1]
+            val c = minOf(m.text.length, MSG_CAP) + 30
+            if (total + c > TAIL_BUDGET && n - tailStart >= 1) {
+                break
+            }
+            total += c
+            tailStart--
+        }
+
+        if (tailStart > chat.summaryUpTo) {
+            Events.progress(chatId, "पुरानी बातचीत की स्मृति अपडेट हो रही है…")
+            foldMemory(app, key, chatId, chat, tailStart)
+            chat = ChatStore.load(app, chatId) ?: chat
+        }
+
+        var lastUser = ""
+        for (i in chat.messages.indices.reversed()) {
+            if (chat.messages[i].role == "user") {
+                lastUser = chat.messages[i].text
+                break
+            }
+        }
+
+        // Older messages, plus clipped long ones from the tail, are searched for relevant paragraphs.
+        val pool = ArrayList<Msg>()
+        for (i in 0 until minOf(tailStart, chat.messages.size)) {
+            pool.add(chat.messages[i])
+        }
+        for (i in tailStart until chat.messages.size - 1) {
+            if (chat.messages[i].text.length > MSG_CAP) {
+                pool.add(chat.messages[i])
+            }
+        }
+        val related = Retriever.find(pool, lastUser.take(2000), 6000)
+
+        val sys = StringBuilder(SYSTEM_BASE)
+        if (chat.memory.isNotBlank()) {
+            sys.append("\n\n[इस चैट की संचित स्मृति — पुरानी बातचीत का सार]\n").append(chat.memory)
+        }
+        if (related.isNotBlank()) {
+            sys.append("\n\n[पुरानी बातचीत से प्रासंगिक अंश]\n").append(related)
+        }
+
+        val roles = ArrayList<String>()
+        val texts = ArrayList<String>()
+        for (i in tailStart until chat.messages.size) {
+            val m = chat.messages[i]
+            if (m.role == "error") {
+                continue
+            }
+            val role = if (m.role == "user") "user" else "model"
+            val body = if (i == chat.messages.size - 1) m.text else clipMid(m.text, MSG_CAP)
+            if (roles.isNotEmpty() && roles[roles.size - 1] == role) {
+                texts[texts.size - 1] = texts[texts.size - 1] + "\n\n" + body
+            } else {
+                roles.add(role)
+                texts.add(body)
+            }
+        }
+        if (roles.isEmpty() || roles[0] == "model") {
+            roles.add(0, "user")
+            texts.add(0, "(पिछली बातचीत जारी है)")
+        }
+        val contents = JSONArray()
+        for (i in roles.indices) {
+            contents.put(Gemini.content(roles[i], JSONArray().put(Gemini.textPart(texts[i]))))
+        }
+        return Req(sys.toString(), contents)
+    }
+
+    private fun foldMemory(app: Context, key: String, chatId: String, chat: Chat, upTo: Int) {
+        var memory = chat.memory
+        var idx = chat.summaryUpTo
+        while (idx < upTo) {
+            val sb = StringBuilder()
+            var j = idx
+            while (j < upTo && (sb.length < FOLD_BATCH || j == idx)) {
+                val m = chat.messages[j]
+                if (m.role != "error") {
+                    sb.append(if (m.role == "user") "[यूज़र] " else "[AI] ")
+                    sb.append(clipMid(m.text, 12000)).append("\n\n")
+                }
+                j++
+            }
+            val prompt = "नीचे इस चैट की अब तक की स्मृति है और उसके बाद की नई बातचीत। दोनों को मिलाकर नई, अद्यतन स्मृति लिखिए।\n" +
+                "नियम: तथ्य, नाम, संख्याएँ, तिथियाँ, परिभाषाएँ, यूज़र का लक्ष्य/परीक्षा/विषय, लिए गए निर्णय, समझाई गई मुख्य अवधारणाएँ और अधूरे प्रश्न न खोएँ। " +
+                "पुरानी स्मृति की महत्वपूर्ण बातें हटाइए मत। 4000 शब्दों के भीतर रखिए। केवल स्मृति का पाठ दीजिए।\n\n" +
+                "[पुरानी स्मृति]\n" + (if (memory.isBlank()) "(अभी कुछ नहीं)" else memory) +
+                "\n\n[नई बातचीत]\n" + sb.toString()
+            memory = try {
+                Gemini.generate(key, MEMORY_SYSTEM, Gemini.userContents(prompt)).text.trim()
+            } catch (e: ApiException) {
+                if (e.fatal) {
+                    throw e
+                }
+                crude(memory, sb.toString())
+            } catch (e: Exception) {
+                crude(memory, sb.toString())
+            }
+            idx = j
+            val newMemory = memory
+            val newIdx = idx
+            ChatStore.update(app, chatId) { c ->
+                c.memory = newMemory
+                c.summaryUpTo = newIdx
+            }
+        }
+    }
+
+    /** Used only if the memory-writing call fails: keep the start of every old message. */
+    private fun crude(old: String, added: String): String {
+        val sb = StringBuilder(old)
+        for (block in added.split("\n\n")) {
+            if (block.isNotBlank()) {
+                sb.append("\n").append(block.take(400))
+            }
+        }
+        return sb.toString().takeLast(20000)
+    }
+}
+@@@END
